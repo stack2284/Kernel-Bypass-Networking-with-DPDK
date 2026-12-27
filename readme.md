@@ -126,7 +126,6 @@ Pinging the VM's IP and observing 100% packet loss only confirms the kernel no l
 ├── .gitignore                            # Ignores .DS_Store, build/, *.o, *.d
 ├── LICENSE                               # MIT License
 ├── readme.md                             # Project documentation (this file)
-├── README_fixed.md                       # Legacy README copy (kept untouched)
 └── dpdk-l2echo/
     ├── Makefile                          # Builds l2_echo, l2_multi_echo, and offline unit tests
     ├── setup.sh                          # Installs build deps and builds DPDK 24.03 on Ubuntu
