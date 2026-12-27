@@ -1,197 +1,153 @@
-# Low-Latency Kernel-Bypass Networking with DPDK
+# DPDK Layer-2 Echo Servers (`dpdk-l2echo`)
 
-This project is a deep dive into high-performance, low-latency networking that implements the core principles of HFT (High-Frequency Trading) infrastructure. It demonstrates how to bypass the operating system kernel to process raw Ethernet packets at nanosecond speeds.
+Two C++17 DPDK Layer-2 Ethernet echo applications for Linux, a DPDK-free header containing the shared packet/queue logic, an offline unit test binary, and shell scripts for Ubuntu environment setup.
 
-The repository contains two applications:
-
-1. **`l2_echo`** — a simple, single-core "Hello World" application that proves the kernel-bypass concept.
-2. **`l2_multi_echo`** — a high-performance, multi-core, "share-nothing" server that scales linearly by using hardware RSS (Receive Side Scaling) and dedicated queues per core.
-
-> The *real* project is not only the ~200 lines of C++ code — it’s the complex environment, hardware bindings, and systems-level engineering required to make it run.
+> **Verification status:** The shared packet and queue logic is verified by offline unit tests. The workflow in `.github/workflows/ci.yml` is set up to compile both DPDK applications on Ubuntu against `libdpdk-dev`; the current version has not been compiled or run against DPDK on the development Mac. No throughput, latency, or multi-core scaling numbers have been measured.
 
 ---
 
-## 🎯 Core Concepts Demonstrated
+## What It Is
 
-This project shows a deep understanding of the full networking stack, from the C++ application down to hardware registers:
-
-- **Kernel-Bypass Networking**: Avoid the OS kernel for packet I/O.
-- **DPDK (Data Plane Development Kit)**: Industry-standard C library for user-space networking.
-- **User-space drivers (UIO/VFIO)**: Bind the NIC away from the kernel (e.g. `virtio-pci`) and control it from user-space via `uio_pci_generic` or VFIO.
-- **Polling vs. Interrupts**: Replace unpredictable IRQs with a 100% CPU busy-poll loop for predictable, low latency.
-- **Zero-Copy & DMA**: Use `rte_mempool`/`rte_mbuf` so the NIC writes packets directly to user-space buffers via DMA.
-- **Multi-core "Share-Nothing" Architecture**: Give each core dedicated, lock-free Rx/Tx queues for near-linear scaling.
-- **Hardware RSS**: Configure the NIC to hash and distribute incoming traffic across multiple Rx queues.
-- **Systems engineering & virtualization**: Troubleshoot virtualization limitations (e.g., virtio multiqueue support) and kernel module dependencies.
+- **`l2_echo`** (`dpdk-l2echo/src/l2_echo.cpp`) — Single-core L2 echo server on DPDK port `0` with one Rx queue, one Tx queue, and one mbuf mempool.
+- **`l2_multi_echo`** (`dpdk-l2echo/src/l2_multi_echo.cpp`) — Multi-core L2 echo server on DPDK port `0` that clamps Rx/Tx queue counts to the NIC's reported limits, creates one mbuf mempool per queue, maps enabled lcores to dense queue IDs `0..nb_queues-1`, and enables hardware RSS when multiple queues and matching RSS offloads are available.
+- **`l2_echo_logic.hpp`** (`dpdk-l2echo/src/l2_echo_logic.hpp`) — Pure C++17 header (no DPDK dependency) implementing Ethernet header length checks, in-place MAC rewriting, queue count clamping, RSS offload masking, and lcore-to-queue mapping.
 
 ---
 
-## 1. Why the Kernel is the Bottleneck
+## How It Works
 
-A typical networking call like `recv()` goes through the kernel — which introduces latency and jitter due to:
-
-1. **System call overhead** (`syscall`) — slow.
-2. **Context switches** — save/restore state and mode switches.
-3. **Data copies** — kernel memory → user memory (double-copy).
-4. **Interrupts** — unpredictable latency (jitter).
-
-**DPDK fixes these** by:
-
-- Removing system calls (NIC is bound to user-space driver).
-- Avoiding context switches (user-space busy-polling loop).
-- Eliminating copies (DMA into `rte_mbuf`s).
-- Avoiding interrupts (busy polling).
-
-This yields the lowest, most predictable latency possible for packet processing.
+1. **Initialization & device checks:** Both apps initialize DPDK EAL, verify port `0` is valid, and call `rte_eth_dev_info_get()` to inspect `max_rx_queues`, `max_tx_queues`, and (in `l2_multi_echo`) `flow_type_rss_offloads`. Descriptor ring sizes (`1024` Rx / `1024` Tx) are adjusted via `rte_eth_dev_adjust_nb_rx_tx_desc()`.
+2. **Queue & RSS setup (`l2_multi_echo`):** Queue count is clamped to `min(nb_lcores, max_rx_queues, max_tx_queues)`. Enabled lcores (including non-zero-based or sparse lists like `-l 2-5` or `-l 1,3`) are mapped densely to `0..nb_queues-1`; any excess lcores beyond `nb_queues` exit their worker loop immediately without polling a queue. When `nb_rx_queues > 1`, desired RSS flags (`IP | TCP | UDP`) are masked with `dev_info.flow_type_rss_offloads`; if none match or only 1 queue is active, RSS is disabled (`RTE_ETH_MQ_RX_NONE`). Each active queue gets its own `MBUF_POOL_<q>` mempool (`8191` mbufs, cache `250`).
+3. **Packet processing loop:** Each active lcore polls `rte_eth_rx_burst()` in bursts of `32` mbufs and passes each frame's first segment (`rte_pktmbuf_data_len(buf)`) to `l2echo::rewrite_eth_macs()`:
+   - Frames shorter than `14` bytes are freed and dropped.
+   - Valid frames have bytes `6..11` (original source MAC) copied to bytes `0..5` (destination MAC), and port `0`'s MAC written into bytes `6..11` (source MAC). Bytes `12..13` (EtherType) and the payload are left untouched.
+   - Valid frames are sent via `rte_eth_tx_burst()`; any unsent mbufs are freed.
+4. **Shutdown:** Both apps install `SIGINT`/`SIGTERM` handlers that set a stop flag. On exit, `l2_multi_echo` waits for worker lcores via `rte_eal_mp_wait_lcore()`, and both apps call `rte_eth_dev_stop()`, `rte_eth_dev_close()`, and `rte_eal_cleanup()`.
 
 ---
 
-## 2. Environment (the 90% of the work)
+## Setup (Linux / Ubuntu)
 
-This project requires careful environment setup. I used a **MacBook Pro (M4)** running an **Ubuntu 24.04 (ARM64)** VM in **UTM**. The VM configuration and virtualization backend are critical for DPDK to talk to a NIC correctly.
+### 1. Install DPDK
 
-### VM setup (UTM)
-1. **Host:** macOS (Apple Silicon M4)
-2. **VM software:** UTM
-3. **VM type:** **Virtualize** (Apple Virtualization Framework) or **Emulate** (QEMU) depending on multiqueue requirements
-4. **Guest OS:** Ubuntu Server 24.04 (ARM64)
-5. **Network:** Use **Bridged (Advanced)** mode so the VM gets its own IP and the virtual NIC is exposed as a PCI device.
-
-> **Important:** The choice of Virtualize vs Emulate affects virtio-net features. Apple's Virtualize backend often exposes only a single Rx/Tx queue; to run `l2_multi_echo` with multiple queues you may need a QEMU-based VM configured with multiqueue support.
-
-### Install DPDK & dependencies (inside the VM)
+**Option A — Ubuntu packages:**
 
 ```bash
-# 1. Update and install build tools
 sudo apt-get update
-sudo apt-get install -y build-essential meson ninja-build python3-pyelftools libnuma-dev pkg-config
-
-# 2. Install critical kernel extras (required for some UIO drivers)
-sudo apt-get install -y linux-modules-extra-$(uname -r)
-
-# 3. Download and build DPDK from source
-cd ~
-wget https://fast.dpdk.org/rel/dpdk-24.03.tar.xz
-tar -xf dpdk-24.03.tar.xz
-cd dpdk-24.03
-meson build -Dplatform=generic
-cd build
-ninja
-sudo ninja install
-sudo ldconfig
+sudo apt-get install -y g++ libdpdk-dev pkg-config dpdk
 ```
 
----
+(`dpdk` provides `dpdk-devbind.py` for step 2; building only, as in CI, needs `g++ libdpdk-dev pkg-config`.)
 
-## 3. The Multiqueue Virtualization Challenge
-
-When attempting to run `l2_multi_echo` with multiple Rx/Tx queues the application failed with:
-
-```
-ETHDEV: Ethdev port_id=0 nb_rx_queues=4 > 1
-EAL: Error - exiting with code: 1
-Cause: Port configuration failed: Unknown error -22 (Invalid Argument)
-```
-
-**Root cause:** the VM’s virtual NIC only exposed a single Rx/Tx queue (common with UTM's `Virtualize` backend using virtio-net). Requesting 4 queues is an invalid argument for that device.
-
-**Solution:** use a VM configured with a multiqueue-capable virtual NIC (e.g., QEMU `-netdev`/`-device virtio-net-pci,mq=on` or UTM "Emulate" with multiqueue enabled), or run the single-core `l2_echo` on the current VM.
-
-**Conclusion:** `l2_echo` (single-core) is the correct target for the default UTM/Virtualize setup. `l2_multi_echo` is included as a demonstration of a scalable architecture and will run correctly only on hardware or a VM that exposes multiple Rx/Tx queues.
-
----
-
-## Project structure
-
-```
-├── Makefile                # builds l2_echo and l2_multi_echo via pkg-config
-├── src/
-│   ├── l2_echo.cpp         # single-core example: one port, one queue, one mempool
-│   └── l2_multi_echo.cpp   # multi-core, RSS-enabled, one Rx/Tx queue per core
-├── scripts/
-│   ├── setup_env.sh        # allocate hugepages (e.g., 1024 x 2MB)
-│   └── bind_nic.sh         # find NIC PCI address, load uio_pci_generic, bind NIC to user-space driver
-└── README.md               # this file
-```
-
-**Notes on important scripts:**
-- `scripts/setup_env.sh` — configures hugepages required by DPDK (`/dev/hugepages`) and may set `ulimit`/sysctl values.
-- `scripts/bind_nic.sh` — finds the kernel interface (e.g. `enp0s1`) and its PCI address (e.g. `0000:00:01.0`), brings the interface down, loads `uio_pci_generic`, and binds the NIC to the user-space driver (this will drop existing network connectivity including SSH).
-
----
-
-## How to run (from the VM console)
-
-> **Run these commands from the VM console** (not via SSH), because `bind_nic.sh` will unbind the NIC and disconnect SSH sessions.
+**Option B — Build DPDK 24.03 from source:**
 
 ```bash
-# 1. Change to the project directory
-cd ~/dpdk-l2echo
-
-# 2. Build the apps
-make
-
-# --- One-time setup per VM reboot ---
-# 3. Setup hugepages
-sudo ./scripts/setup_env.sh
-
-# 4. Bind NIC to DPDK (this will disconnect SSH if you are using it)
-sudo ./scripts/bind_nic.sh
-
-# --- Run the application ---
-# 5. Run single-core server
-sudo ./build/l2_echo -l 1
-
-# OR (multiqueue VM required):
-# sudo ./build/l2_multi_echo -l 0-3
+chmod +x dpdk-l2echo/setup.sh
+sudo ./dpdk-l2echo/setup.sh
 ```
 
----
+Set `DPDK_SHA256=<expected-sha256>` (with `sudo -E`) to verify the downloaded tarball checksum before extraction. Re-running `setup.sh` when `build/` already exists reconfigures Meson cleanly.
 
-## How to test (the proof of success)
+### 2. Configure Hugepages and Bind a NIC (per reboot)
 
-The proof that the kernel is bypassed is that the kernel’s networking stack will not respond to pings while `l2_echo` owns the NIC. With `l2_echo` running in the VM console:
-
-1. From your Mac (host), find the VM IP (e.g., `192.170.1.194`).
-2. Ping the VM:
+> Run these from a local or VM console, not over SSH, if you are binding your primary NIC. Binding moves the NIC away from the Linux kernel and drops active network/SSH connections on that interface.
 
 ```bash
-ping 192.170.1.194
+# Allocate 2 MiB hugepages and mount hugetlbfs at /mnt/huge
+sudo ./dpdk-l2echo/scripts/setup_env.sh
+
+# Bind a NIC to a DPDK user-space driver
+sudo ./dpdk-l2echo/scripts/bind_nic.sh
 ```
 
-**Expected result:** 100% packet loss — e.g.:
+Environment overrides supported by the scripts:
 
-```
-PING 192.170.1.194 (192.170.1.194): 56 data bytes
-Request timeout for icmp_seq 0
-Request timeout for icmp_seq 1
-...
-100% packet loss
-```
-
-This demonstrates the kernel never sees the packets — your user-space DPDK app intercepts them at Layer 2, flips MACs, and sends replies directly.
+- `setup_env.sh`: `NUM_HUGEPAGES` (default `1024`), `HUGE_MOUNT` (default `/mnt/huge`), `NUMA_NODE` (default `0`; falls back to `/sys/kernel/mm/hugepages` on non-NUMA systems). Verifies the actual allocated count before succeeding.
+- `bind_nic.sh`: `DPDK_DEVBIND` (auto-discovered via `PATH` and `/usr/{local/,}{bin,sbin}/dpdk-devbind.py`), `DPDK_DRIVER` (default `uio_pci_generic`; e.g. `vfio-pci`), `KERNEL_DRIVER` (default `virtio-pci`), `NIC_IF_NAME`, and `NIC_PCI_ADDR`. Exits non-zero if `dpdk-devbind.py` or a matching NIC is not found.
 
 ---
 
-## Troubleshooting & tips
+## Build and Run
 
-- Use the VM console for `bind_nic.sh` and related steps to avoid losing access.
-- If you need multiple Rx/Tx queues, ensure your virtual NIC and hypervisor expose multiqueue support (QEMU/Emulate + `mq=on` or real NIC).
-- Make sure `linux-modules-extra-$(uname -r)` is installed when using `uio_pci_generic`.
-- Check `dmesg` and DPDK's EAL error messages for port configuration failures.
+```bash
+# Build both DPDK applications into dpdk-l2echo/build/
+make -C dpdk-l2echo
+
+# Single-core echo server
+sudo ./dpdk-l2echo/build/l2_echo -l 1
+
+# Multi-core echo server (contiguous, shifted, or sparse lcore lists supported)
+sudo ./dpdk-l2echo/build/l2_multi_echo -l 0-3
+# Examples:
+# sudo ./dpdk-l2echo/build/l2_multi_echo -l 2-5
+# sudo ./dpdk-l2echo/build/l2_multi_echo -l 1,3
+```
+
+Press `Ctrl+C` (`SIGINT`) or send `SIGTERM` for a clean shutdown.
 
 ---
 
-## Summary
+## Test
 
-This repository demonstrates the architecture, code, and environment required to achieve kernel-bypass networking using DPDK. The included `l2_echo` and `l2_multi_echo` examples show how to build single-core and multi-core, low-latency packet processing applications. The real engineering work is in the VM configuration, driver binding, hugepages, and ensuring the virtual/hardware NIC supports the features you need.
+### Offline Unit Tests (no DPDK required)
 
-If you want, I can also:
-- produce a printer-friendly `README.pdf` or `README.md` update in-place,
-- add a troubleshooting checklist, or
-- create a condensed quick-start `QUICKSTART.md`.
+```bash
+make -C dpdk-l2echo test
+```
+
+Builds and runs `dpdk-l2echo/tests/test_l2_echo_logic.cpp` into `dpdk-l2echo/build/test_l2_echo_logic` without invoking `pkg-config` or linking DPDK. It checks:
+
+- Ethernet header minimum length validation (`< 14` vs `>= 14` bytes).
+- In-place MAC rewrite on exact 14-byte and payload-bearing frames, plus rejection/non-modification of short or null buffers.
+- Symmetric queue clamping against `max_rx_queues` and `max_tx_queues`.
+- RSS offload masking.
+- Dense lcore-to-queue mapping for contiguous, non-zero-based, sparse, clamped, and duplicate lcore lists.
+
+### Continuous Integration
+
+`.github/workflows/ci.yml` runs on `ubuntu-latest`:
+
+1. Checks shell script syntax (`bash -n`).
+2. Runs `make -C dpdk-l2echo test` before installing DPDK.
+3. Installs `g++`, `libdpdk-dev`, and `pkg-config`.
+4. Compiles both `l2_echo` and `l2_multi_echo` via `make -B -C dpdk-l2echo all`.
+
+### Note on Live Packet Verification
+
+Pinging the VM's IP and observing 100% packet loss only confirms the kernel no longer owns the NIC. To confirm Layer-2 echoing on a live NIC, send Ethernet frames from a peer host and capture the returning frames with `tcpdump` to verify swapped source/destination MAC addresses.
 
 ---
 
-*Last updated:* November 7, 2025
+## Project Layout
 
+```text
+.
+├── .github/workflows/ci.yml              # Ubuntu CI: shell syntax, offline tests, DPDK build
+├── .gitignore                            # Ignores .DS_Store, build/, *.o, *.d
+├── LICENSE                               # MIT License
+├── readme.md                             # Project documentation (this file)
+├── README_fixed.md                       # Legacy README copy (kept untouched)
+└── dpdk-l2echo/
+    ├── Makefile                          # Builds l2_echo, l2_multi_echo, and offline unit tests
+    ├── setup.sh                          # Installs build deps and builds DPDK 24.03 on Ubuntu
+    ├── scripts/
+    │   ├── setup_env.sh                  # Mounts hugetlbfs and allocates/verifies 2 MiB hugepages
+    │   └── bind_nic.sh                   # Locates dpdk-devbind.py and binds a NIC to DPDK driver
+    ├── src/
+    │   ├── l2_echo_logic.hpp             # DPDK-free C++17 packet/queue/RSS helper logic
+    │   ├── l2_echo.cpp                   # Single-core DPDK L2 echo app
+    │   └── l2_multi_echo.cpp             # Multi-core RSS DPDK L2 echo app
+    └── tests/
+        └── test_l2_echo_logic.cpp        # Plain C++17 unit tests for l2_echo_logic.hpp
+```
+
+---
+
+## Known Limits
+
+- **Not measured or run on hardware:** the current version has not been run on a DPDK-capable machine; no latency, throughput, or multi-core scaling benchmarks exist.
+- **Single port:** Hardcoded to `PORT_ID = 0`.
+- **Pure L2 rewrite on first segment only:** Checks `rte_pktmbuf_data_len(buf) >= 14` and rewrites only the 14-byte Ethernet II header; does not parse VLAN tags, IP/ICMP headers, or checksums, and does not linearize multi-segment headers.
+- **No runtime stats:** Neither app maintains per-core packet/drop counters.
+- **Single-queue virtual NICs:** Environments that expose only one queue (such as UTM's Apple Virtualization backend) clamp `l2_multi_echo` to 1 queue with RSS disabled; multi-queue RSS requires a multi-queue NIC or hypervisor configuration (e.g., QEMU/KVM `virtio-net-pci,mq=on` or a multi-queue physical NIC).
+- **No live DPDK packet-loopback CI test yet:** CI verifies compilation against `libdpdk-dev` and runs the offline C++17 unit tests, not a live `net_ring`/veth packet run.
