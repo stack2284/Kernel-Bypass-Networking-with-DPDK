@@ -1,95 +1,112 @@
 #!/bin/bash
 #
-# This is a one-shot script to set up the entire DPDK environment
-# on a fresh Ubuntu Server 24.04 VM (or similar Debian-based system).
+# Sets up a DPDK 24.03 build environment on Ubuntu 24.04 (or similar Debian-based Linux).
 #
-# 1. Installs all dependencies (build tools, kernel modules, DPDK deps).
-# 2. Downloads, compiles, and installs the DPDK library.
+# 1. Installs build tools, kernel extra modules, and DPDK dependencies.
+# 2. Downloads, compiles, and installs DPDK from source.
 #
 # USAGE:
-# 1. After installing the VM, clone your project:
-#    git clone ...
-#    cd your-project-repo
-# 2. Make this script executable: chmod +x setup_vm.sh
-# 3. Run it with sudo:         sudo ./setup.sh
+#   chmod +x setup.sh
+#   sudo ./setup.sh
+# Optional:
+#   DPDK_SHA256=<expected-sha256> sudo -E ./setup.sh
 
-set -e # Exit immediately if any command fails
+set -euo pipefail
 
-# --- 0. Sudo Check ---
+# --- 0. Root Check ---
 if [ "$(id -u)" -ne 0 ]; then
-  echo "This script must be run with sudo." >&2
-  echo "Please run: sudo $0"
-  exit 1
+    echo "This script must be run as root (e.g. with sudo)." >&2
+    echo "Please run: sudo $0" >&2
+    exit 1
 fi
 
 # --- Configuration ---
-DPDK_VERSION="dpdk-24.03"
+DPDK_VERSION="${DPDK_VERSION:-dpdk-24.03}"
+TARBALL="${DPDK_VERSION}.tar.xz"
+DOWNLOAD_URL="https://fast.dpdk.org/rel/${TARBALL}"
 
-# Find the real user's home directory, even when run with sudo
-if [ -n "$SUDO_USER" ]; then
+run_as_user() {
+    if [ -n "${SUDO_USER:-}" ]; then
+        sudo -u "$SUDO_USER" -- "$@"
+    else
+        "$@"
+    fi
+}
+
+# Find the invoking user's home directory, handling empty SUDO_USER cleanly
+if [ -n "${SUDO_USER:-}" ]; then
     USER_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
 else
-    # Fallback if not run with sudo (though we checked)
-    USER_HOME=$(eval echo ~$USER)
+    USER_HOME="${HOME:-/root}"
 fi
 
-DPDK_SRC_DIR="$USER_HOME/$DPDK_VERSION"
+if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
+    echo "Error: could not determine target home directory." >&2
+    exit 1
+fi
 
-echo "--- 🐧 Setting up Ubuntu VM for DPDK ---"
-echo "DPDK source will be in: $DPDK_SRC_DIR"
-echo "This will take several minutes..."
+DPDK_SRC_DIR="${USER_HOME}/${DPDK_VERSION}"
+
+echo "--- Setting up Ubuntu host/VM for DPDK ---"
+echo "DPDK source directory: ${DPDK_SRC_DIR}"
 
 # --- 1. Install Dependencies ---
 echo ""
 echo "Updating apt and installing dependencies..."
 apt-get update
 apt-get install -y build-essential meson ninja-build python3-pyelftools \
-                   libnuma-dev pkg-config linux-modules-extra-$(uname -r) wget
+                   libnuma-dev pkg-config "linux-modules-extra-$(uname -r)" wget
 
-# --- 2. Download DPDK (as the user) ---
+# --- 2. Download DPDK ---
 echo ""
-echo "Downloading DPDK to $USER_HOME..."
-cd $USER_HOME
-if [ ! -f "$DPDK_VERSION.tar.xz" ]; then
-    # Run wget as the original user, not root, to avoid permission issues
-    sudo -u $SUDO_USER wget https://fast.dpdk.org/rel/$DPDK_VERSION.tar.xz
+echo "Downloading DPDK to ${USER_HOME}..."
+cd "$USER_HOME"
+if [ ! -f "$TARBALL" ]; then
+    run_as_user wget "$DOWNLOAD_URL"
 else
-    echo "DPDK tarball already downloaded."
+    echo "DPDK tarball already downloaded: ${TARBALL}"
 fi
 
-# --- 3. Extract DPDK (as the user) ---
+if [ -n "${DPDK_SHA256:-}" ]; then
+    echo "Verifying SHA-256 checksum of ${TARBALL}..."
+    printf '%s  %s\n' "$DPDK_SHA256" "$TARBALL" | sha256sum -c -
+else
+    echo "Note: DPDK_SHA256 not set; skipping tarball checksum verification."
+fi
+
+# --- 3. Extract DPDK ---
 if [ -d "$DPDK_SRC_DIR" ]; then
     echo "DPDK directory already exists, skipping extraction."
 else
-    echo "Extracting DPDK..."
-    sudo -u $SUDO_USER tar -xf $DPDK_VERSION.tar.xz
+    echo "Extracting ${TARBALL}..."
+    run_as_user tar -xf "$TARBALL"
 fi
 
 # --- 4. Build and Install DPDK ---
 echo ""
 echo "Building DPDK..."
-cd $DPDK_SRC_DIR
-# Run meson/ninja as the user
-sudo -u $SUDO_USER meson build -Dplatform=generic
-cd build
-sudo -u $SUDO_USER ninja
+cd "$DPDK_SRC_DIR"
+if [ -f "build/build.ninja" ]; then
+    echo "Existing build directory found; reconfiguring with meson..."
+    run_as_user meson setup --reconfigure build -Dplatform=generic
+else
+    run_as_user meson setup build -Dplatform=generic
+fi
+run_as_user ninja -C build
 
-echo "Installing DPDK (this requires sudo)..."
-# Install (as root)
-ninja install
-# Update the system's library cache
+echo "Installing DPDK..."
+ninja -C build install
 ldconfig
 
 echo ""
 echo "--------------------------------------------------------"
-echo "✅ DPDK Environment is Set Up!"
+echo "DPDK environment is set up."
 echo ""
-echo "--- ⬇️ How to Run Your Project (after every reboot) ---"
-echo "1. Log in to this VM (at the console, not SSH)."
-echo "2. cd ~/dpdk-l2echo  (or your project directory)"
-echo "3. sudo ./scripts/setup_env.sh"
-echo "4. sudo ./scripts/bind_nic.sh"
-echo "5. make"
-echo "6. sudo ./build/l2_echo -l 1"
-echo "   (or sudo ./build/l2_multi_echo -l 0-3)"
+echo "How to run after each reboot (from the VM/host console, not SSH):"
+echo "  1. cd <repo>/dpdk-l2echo"
+echo "  2. sudo ./scripts/setup_env.sh"
+echo "  3. sudo ./scripts/bind_nic.sh"
+echo "  4. make"
+echo "  5. sudo ./build/l2_echo -l 1"
+echo "     (or sudo ./build/l2_multi_echo -l 0-3)"
 echo "--------------------------------------------------------"
